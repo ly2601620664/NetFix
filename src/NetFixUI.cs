@@ -232,7 +232,7 @@ namespace NetFix
     // ---------------- 引擎：释放嵌入的 NetFix.ps1 并以子进程运行 ----------------
     static class Engine
     {
-        public const string Version = "1.2.1";
+        public const string Version = "1.2.2";
         public static string Dir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "NetFix", "engine");
         public static string Ps1 = Path.Combine(Dir, "NetFix.ps1");
         public static string TracePath;

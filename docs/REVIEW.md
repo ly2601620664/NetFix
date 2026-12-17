@@ -261,3 +261,164 @@
 ### 复核总评：PASS
 
 S1、S2 两项严重问题均已修复并有实测证据；G1–G7 与 README 同步项全部闭环或为可接受的提示方案；release 与回归全部通过。
+
+---
+
+## v1.2.1 复审（2026-12-17 18:19–18:38）
+
+- 复审范围：`NetFix.ps1`（`$script:EngineVersion = '1.2.1'`，65 238 B）、`src\NetFixUI.cs`（`Engine.Version = "1.2.1"`）、`build.ps1`、`NetFix.bat`、`NetFix-Diag.bat`、`README.md`、`tests\regress.ps1`、`release\`、GitHub v1.2.1 发布页
+- 复审环境：同前（zh-CN，2560×1440 @150% DPI，非管理员会话），Windows PowerShell 5.1 + pwsh 7；用户 18:10 的真实管理员日志 `netfix-20261217-181036.log`（v1.2.0，`-Deep -DisableTun`）作为对照基准
+- 方式：只读代码审阅 + 单测级验证（AST 抽取函数做桩测试、复刻判定正则跑样本）+ 实测（回归、客户端 deep 演练自截图、release 与 GitHub 资产哈希比对、服务依赖查询）。未改动任何源码；临时测试脚本放在 `%TEMP%\netfix-review\`，仓库内无新增文件（`git status` 0 变更）
+
+### 总评：FAIL（1 项严重必须修复，2 项一般建议同轮修复，其余为建议）
+
+v1.2.1 针对用户 18:10 日志的 5 处改动中，**网卡等待（5–60 s + 非 APIPA + 20 s 续租 + 进度）、`Restart-Service` 尽力而为、hosts 只计 IP 开头行、Run 噪音过滤 4 项已实测闭环**；但「netsh 按输出判定」这条核心改动的正则漏掉了 netsh 自己的拼写错误 `Sucessfully reset the Winsock Catalog.`——这正是用户机器上 Winsock 重置的真实输出（18:10 日志第 61 行），**结果与 v1.2.0 相同：重置成功却仍被判「失败」**，界面仍会红字「1 步失败」并弹「部分步骤失败」。该问题 1 行正则即可修复（已验证），修后需重新编译 exe（引擎内嵌）并重新发布。
+
+实测通过项（证据见 C 节）：
+- 回归脚本 5.1：**110 PASS / 0 FAIL**，38.6 s
+- 客户端 `--noelevate --dryrun --nomsg --autorun deep --selfshot`：**exit 0**（7.1 s），轨迹 `RunMode end mode=deep code=0 rows=18 after=18 failed=0 skipped=0`；截图 1492×1106，底色 / 卡片 / WARN 行 / 绿 / 琥珀 / 蓝全部出现，无 FAIL 行
+- `NetFix.ps1` UTF-8 BOM（EF BB BF）完好；`NetFix.exe` 1.2.1.0（18:15:26，晚于 `.cs` 18:14:23 与 `.ps1` 18:14:33）；exe 内嵌引擎 65 238 B 与磁盘逐字节一致
+- release：zip 82 071 B，恰为 5 个文件，`SHA256SUMS.txt` = `487d5c6b…aba9` 与实际一致；包内 5 文件与仓库逐一 SHA256 相同；GitHub v1.2.1 的 zip / exe / SHA256SUMS 三个资产与仓库逐字节哈希一致
+- `Wait-NetworkReady` 桩测试：MinWait 固定等待、169.254.x / 0.0.0.0 / 无 IPv4 / 网卡 Down 均不就绪、60 s 超时、20 s 对每块网卡各续租一次、每 10 s 一条进度、无网卡名不续租、自定义 MinWait/Timeout 全部符合设计；DryRun+Deep 输出中无任何「等待网络恢复」/`renew` 行（零写成立）
+- `Set-StrictMode -Version Latest` 下 `-Diag` 无报错；JSON 顶层字段（含 `FindingsAfter`）稳定；PS 5.1 解析与 C# 5（csc 4.0.30319 编译）均通过
+
+### 对照用户 18:10 日志（v1.2.0）逐项核对
+
+| 18:10 日志 | 当时的误导性输出 | v1.2.1 处理 | 结论 |
+|---|---|---|---|
+| L61–62 `Sucessfully reset the Winsock Catalog.` + L113 步骤「重置 Winsock/TCP 栈 = 失败」 | 成功被判失败 | 改按输出判定，但正则只认 `\bOK\b / Successfully / 成功`，不匹配 netsh 自带拼写错误的 `Sucessfully` | **未覆盖（S1）** |
+| L63–74 `Resetting Compartment, OK!` 等 | — | `\bOK\b` 命中 | 覆盖（样本实测） |
+| L77–94 `net stop` 的 2191 / 2182 / 2189、`System.Management.Automation.RemoteException`、乱码服务名 | 像报错 | 改为 `Restart-Service -Force -ErrorAction Stop`，失败只打一行灰色 INFO | 覆盖 |
+| L43 / 45 / 51 / 53 空 `[INFO]` 行 | 噪音 | `Run` 过滤新增 `$_ -and`（实测空行、`RemoteException`、`More help`、`^\.+$` 均被滤掉） | 覆盖 |
+| L96「修复后复检: FAIL 2 / WARN 0」 | 复检红字 | 连通性在 `NetRecovering` 时降为 WARN；但「DNS  xxx 不可达」「没有默认路由」仍记 FAIL | 部分（G1） |
+| L99「15 秒内网络尚未恢复」 | 文案 | 60 s 超时 + 每 10 s 进度 + 20 s 续租 | 覆盖 |
+| L100–104 验证阶段红色 `[FAIL] DNS/HTTP` | 红字与「结果可能不准确」并存 | `Invoke-Verify` 仍无条件 `Bad` | 未覆盖（G2） |
+| L114「1 块网卡；15 秒内网络未恢复」 | — | 改为「60 秒内网络未恢复」/「网络已恢复」 | 覆盖 |
+| L136 hosts「13 条」混入 GBK 乱码注释行 | 文案 | 只统计 IP 开头行；对本机 hosts 实测 13 → 12 条 | 覆盖 |
+| L95 / 101 / 103 `PS>TerminatingError(Invoke-WebRequest)` | 看起来像异常 | 未处理；实测该行**只写入转录文件，不进 stdout**（界面日志框看不到） | 仅影响日志文件（B6） |
+
+说明：用户 18:10 的场景是 20–40 s 后恢复，v1.2.1 下 `Wait-NetworkReady` 会等到真实 IPv4 后才复检，DNS / HTTP 复检可直接转绿；G1 / G2 只在 60 s 内仍未恢复时出现。
+
+---
+
+### 一、严重（必须修）
+
+#### S1 netsh 成功判定正则漏掉 netsh 自身的拼写错误，Winsock 重置仍被判「失败」
+
+- 位置：`NetFix.ps1` `Invoke-Repair` → 步骤「重置 Winsock/TCP 栈」，第 737 行：
+  ```powershell
+  $good = ([bool]($txt -match '(?i)\bOK\b|Successfully|成功')) -and (-not [bool]($txt -match '(?i)\bfailed\b|失败'))
+  ```
+- 现象：`netsh winsock reset` 成功时的真实输出是 **`Sucessfully reset the Winsock Catalog.`**（少一个 c，Windows netsh 自带的拼写错误，中英文系统均为英文输出）+ `You must restart the computer in order to complete the reset.`，整段没有 `OK`、没有正确拼写的 `Successfully`、没有「成功」。按第 737 行：`good = $false` → `Wr "  netsh winsock reset 未见成功标记"` → `$okAll = $false` → 步骤记「失败」→ UI 状态栏红字「1 步失败，详见日志」+ 弹窗「NetFix · 部分步骤失败」。与 v1.2.0 的误导完全一致，而发布说明写的是「现按输出内容判定」。
+- 证据：
+  1. 用户机器真实输出：`netfix-20261217-181036.log` 第 61–62 行；同系统 `netsh int ip/tcp/ipv6 reset` 的输出含 `OK!`（第 63–74 行），所以其余 4 条命令能判对，唯独 Winsock 判错。
+  2. 复刻第 737 行正则跑 12 个样本（C1）：英文成功样本中**只有 `Sucessfully…` 这一条判成 `good=False`**（`Successfully` 正确拼写、`Resetting Compartment, OK!`、`Reset of all TCP parameters OK! / Ok.`、中文「成功地重置了 Winsock 目录」「重置操作已成功完成」均判 True）；失败样本（`The following command was not found`、`重置失败`、`requires elevation`、空输出、含 OK 但含 failed）均判 False。`-notmatch '失败'` 不会被「成功地重置」误伤。
+  3. `[bool](…) -and (-not [bool](…))` 的运算符优先级正确（自检通过）。
+- 建议修法（已验证）：把 `Successfully` 改为容忍拼写错误的 `Succ?essfully`：
+  ```powershell
+  $good = ([bool]($txt -match '(?i)\bOK\b|Succ?essfully|成功')) -and (-not [bool]($txt -match '(?i)\bfailed\b|失败'))
+  ```
+  修正后 12 个样本全部符合预期（含用户机器的真实输出），其余判定不变。可再加一层保险：`$good = $good -or ($c -eq 0 -and $txt -notmatch '(?i)\bfailed\b|失败')`。修后必须 `build.ps1 -Release` 重新生成 exe（引擎内嵌）并重新发布 v1.2.2，同时把 C1 的样本表加进 `tests\regress.ps1`（见 B5）。
+
+---
+
+### 二、一般（建议本轮修复）
+
+#### G1 `NetRecovering` 时只把「连通性」降为 WARN，复检表里「DNS 不可达」「没有默认路由」仍是红色 FAIL
+
+- 位置：`NetFix.ps1` `Invoke-Diagnose` 第 453–467 行（每块 Up 网卡 `Measure-DnsLatency` ≥ 3000 ms → `AddFinding ("DNS " + $a.Name) 'FAIL' … '不可达'`）、第 493 行（无默认路由 → `'默认路由' 'FAIL'`）；第 580 行只对「连通性」做了 `$script:NetRecovering` 分支。
+- 现象：深度修复后 60 s 内网络未恢复（`$script:NetRecovering = $true`）时，若网卡已 Up 但 DHCP 未完成（APIPA）且 DNS 为静态配置（用户机器正是 223.5.5.5 / 223.6.6.6），复检中「DNS WLAN 2」记 FAIL「不可达」，无默认路由时再记一条 FAIL；这两行在 UI 表格里是红色、DNS 状态卡显示红字「失败」，与琥珀色的「连通性 WARN 网络恢复中」口径矛盾，汇总行为「修复后复检: FAIL n / WARN 1」。v1.2.0 的「FAIL 2 / WARN 0」在 v1.2.1 下变成「FAIL 1 / WARN 1」（默认路由仍在时）。
+- 证据：代码走查（上述三处）；用户 18:10 日志 L96 的 2 条 FAIL 在静默复检中不打印明细，按代码推断即「DNS 不可达」与「连通性」。
+- 建议修法：在 `Invoke-Diagnose` 中，`$script:NetRecovering` 为真时把 DNS 时延 ≥ 3000 ms 与「没有默认路由」两条分支改为 `WARN`，详情加「（网络恢复中）」，建议列写「1–2 分钟后重新诊断」；或更简单：`NetRecovering` 时跳过 `Measure-DnsLatency`，直接记 WARN。
+
+#### G2 「3/3 验证」阶段在网络恢复中仍打印红色 `[FAIL]`，与表格琥珀口径不一致
+
+- 位置：`NetFix.ps1` `Invoke-Verify` 第 791–803 行。
+- 现象：`$script:NetRecovering` 时先打一行 WARN「…以下验证结果可能不准确…」，紧接着 DNS / HTTP 失败仍用 `Bad` 打成红色 `[FAIL] DNS 解析失败（5 秒无结果）` / `[FAIL] HTTP … 失败: 未能解析此远程名称…`，用户看到的是「黄字解释 + 三行红字」，仍会以为修坏了。
+- 证据：代码走查；用户 18:10 日志 L99–104 即为该形态（v1.2.1 仅把第一行文案从 15 秒改为 60 秒）。
+- 建议修法：`Invoke-Verify` 内按 `$script:NetRecovering` 分支：恢复中用 `Wr` 输出「DNS 暂不可用（网络恢复中，1–2 分钟后复查）」「HTTP 暂不可达（网络恢复中）」；只有非恢复状态才用 `Bad`。
+
+---
+
+### 三、建议
+
+| # | 位置 | 内容 | 修法 |
+|---|---|---|---|
+| B1 | `NetFix.ps1` 第 773 行 `Restart-Service -Name $svc -Force -ErrorAction Stop` | ① `Restart-Service` 内部 `WaitForStatus` 无超时，服务停在 StopPending 时会无限阻塞整个修复（界面一直「正在深度修复…」）；② `-Force` 会连带停止 / 重启依赖该服务的服务（本机 `sc enumdepend`：NlaSvc 0 个、netprofm 1 个 `NcdAutoSetup`、Dnscache 4 个含 `RemoteAccess` / `RasMan`，当前均已停止，影响有限）；③ Dnscache 重启失败时只有一行灰色 INFO，表格仍记 OK，`StepNote` 只列成功的——Dnscache 是三者中唯一直接影响解析缓存的，失败应可见 | 用 `System.ServiceProcess.ServiceController` 的 `Stop()` / `Start()` + `WaitForStatus(…, [TimeSpan]::FromSeconds(15))`，捕获 `TimeoutException` 后继续下一条；`Dnscache` 失败写进 `StepNote`「Dnscache 未能重启」并打 WARN（NlaSvc / netprofm 维持 INFO） |
+| B2 | `NetFix.ps1` `Wait-NetworkReady` 第 299–325 行 | ① 就绪条件只认「默认路由所在网卡 Up + 非 APIPA IPv4」：静态 IP 且无网关的局域网环境每次都会等满 60 s 再报「60 秒内网络未恢复」；② 若 TUN 虚拟网卡仍 Up 且持有默认路由（未加 `-DisableTun`），拿其 198.18.x 地址即判就绪，物理网卡尚未恢复就进入复检；③ 续租时 `Run 'ipconfig' @('/renew', $an)` 会把 `Windows IP Configuration` 等 3 行打进日志 | ① 就绪 = 任一 **非 TUN**（`-not (Test-TunAdapter $_)`）Up 网卡拿到非 APIPA IPv4，默认路由只作加分项；② 排除 `Test-TunAdapter` 的网卡；③ 续租改用 `ipconfig /renew "<名>" \| Out-Null` 或复用 `Invoke-BoundedProcess` |
+| B3 | `NetFixUI.cs` `RunMode` 第 847 行；`NetFix.ps1` 第 587–590 行 | 上轮 B4 未处理：梯子在跑时仍直接关闭系统代理（仅琥珀提示）。深度修复同样无「将短暂断网」二次确认（上轮 G3 只做了 RDP 跳过） | `mode != "diag"` 且 `Get-LadderState.Running`（引擎需在 JSON 输出 `LadderRunning`）或 `mode == "deep"` 时弹一次确认 |
+| B4 | 多显示器 DPI（`src\app.manifest` `dpiAware=true`；`NetFixUI.cs` `WorkingArea()` 第 574–577 行用 `Cursor.Position`） | 上轮 B1 / B2 未处理，跨屏仍会位图拉伸、尺寸与居中屏幕可能不一致 | 统一用 `Screen.FromHandle(Handle)`；README 说明或改 PerMonitorV2 |
+| B5 | `tests\regress.ps1` | v1.2.1 的两处核心逻辑（netsh 判定、`Wait-NetworkReady`）没有任何用例，S1 正因此漏出；bat 参数透传往返用例（上轮遗留）仍缺；管理员路径仍无法覆盖 | 新增第 11 组：① 以本文 C1 的 12 个样本断言判定函数（把第 737 行判定抽成 `Test-NetshOutput` 纯函数）；② 用本文 C2 的桩方法（AST 抽取 `Wait-NetworkReady`，把 `[Diagnostics.Stopwatch]::StartNew()` 替换为假时钟，mock `Get-NetRoute` / `Get-NetAdapter` / `Get-NetIPAddress` / `Start-Sleep` / `Run` / `Inf`）断言 APIPA 过滤、20 s 续租、60 s 超时；已实测在 5.1 下可行 |
+| B6 | `NetFix.ps1` `Run` 第 96 行、`Invoke-Diagnose` 第 576 行、`Invoke-Verify` 第 800 行 | 残余噪音：`Windows IP Configuration`、`Current WinHTTP proxy settings:`、`Direct access (no proxy server).` 仍以 `[INFO]` 打出；被 try/catch 捕获的 `Invoke-WebRequest` 错误会往**转录日志**写一行 `PS>TerminatingError(Invoke-WebRequest):"…"`（实测 stdout 0 行，界面不显示） | 过滤正则追加 `^Windows IP Configuration\|^IP 配置\|^-+$`；`Invoke-WebRequest` 改用 `Invoke-BoundedProcess` 或在 catch 中 `$Error.Clear()` 可减少转录噪音（可接受不改） |
+| B7 | `NetFix.ps1` 第 77 行 `$script:LadderProcessPattern`；第 448 行 | 上轮 B3 未处理：`meta` / `kuai` / `warp` 等宽泛子串易误匹配；梯子后台服务的诊断状态仍为 `OK`（复核要求 INFO，功能等价） | 加词边界 / 限定完整进程名；状态改 `INFO` 与日志一致 |
+| B8 | 上轮 G2（他人凭据提权） | 仍为「仅提示」方案（`CheckOtherAccount` 日志 + 状态行提示），README 第 158 行已说明；本环境无法验证 | 可接受；后续可改为按登录用户 SID 操作 `HKU\<SID>` |
+| B9 | `NetFix.ps1` `Show-Banner` 第 348 行 | 标题横幅写死 `v1.2`，与 `EngineVersion` 不同步 | 改为 `"v" + $script:EngineVersion` |
+
+上轮问题闭环状态：S1 / S2 / G1 / G3–G7 / B5 / B6 / B7 / B8 / B10 已闭环（本轮复核 `git status` 干净，`.gitignore` 已覆盖 `engine\`、`release\`、`_*.png` 等测试产物）；B1 / B2 / B3 / B4（现 B3 / B4 / B7）与 bat 透传用例（现 B5）仍开放；本轮新增 S1、G1、G2 三项。
+
+---
+
+### C. 实测记录
+
+#### C1 netsh 判定正则样本（复刻第 737 行，PS 5.1，`%TEMP%\netfix-review\regex.ps1`）
+
+| 样本 | 现正则 good | `Succ?essfully` 修正后 | 期望 |
+|---|---|---|---|
+| `Sucessfully reset the Winsock Catalog.` + `You must restart the computer…`（用户 18:10 日志 L61–62 原文） | **False（误判）** | True | True |
+| `Successfully reset the Winsock Catalog.`（正确拼写） | True | True | True |
+| `Resetting Compartment Forwarding, OK!` / `Resetting Compartment, OK!` / `Resetting Control Protocol, OK!`（L63–65 / L72–74） | True | True | True |
+| `Reset of all TCP parameters OK!` / `Ok.`（L67–68） | True | True | True |
+| 中文 `成功地重置了 Winsock 目录。` / `你必须重新启动计算机才能完成重置。` | True | True | True |
+| 中文 `重置操作已成功完成。` | True | True | True |
+| `The following command was not found: winsock resetx.` | False | False | False |
+| `重置失败。` | False | False | False |
+| `The requested operation requires elevation (Run as administrator).` | False | False | False |
+| 空输出 | False | False | False |
+| `Resetting Compartment, OK!` + `Operation failed.` | False | False | False |
+
+12 个样本中仅第一条误判，即 S1。
+
+#### C2 `Wait-NetworkReady` 桩测试（PS 5.1，`%TEMP%\netfix-review\wnr.ps1`，AST 抽取函数 + 假时钟 + 命令 mock）
+
+| 场景 | 结果 |
+|---|---|
+| A 默认路由 + Up + 192.168.1.10 | `true`，第 1 次轮询即返回；先 `Start-Sleep 5`，无续租、无进度行 |
+| B 169.254.10.20 → 无 IPv4 → 0.0.0.0 → 0.0.0.0+10.1.2.3 | 前 3 次不就绪，第 4 次 `true`（时钟 8 s） |
+| C 始终无默认路由，网卡名 `WLAN 2` / `Ethernet` | 60 s 返回 `false`；20 s 时各续租一次（`ipconfig /renew WLAN 2`、`/renew Ethernet`）；进度行在 5 / 15 / 25 / 35 / 45 / 55 s 共 6 条，另有 2 条「等待 20 秒仍未拿到 IPv4，尝试 DHCP 续租」INFO |
+| D 无默认路由且 `AdapterNames` 为空 | `false`，`Run` 调用 0 次 |
+| E 路由所在网卡 Down（有旧 IP）→ Up + 169.254.1.1 → Up + 192.168.1.10 | 第 3 次轮询才 `true` |
+| F `Wait-NetworkReady 2 25` | 25 s 超时，首个 sleep 为 2 s |
+
+脚本自身断言 8 PASS / 1 FAIL，唯一 FAIL 是 C 场景我把 `Inf` 总数写成 6（漏算了 2 条续租 INFO），函数行为正确。DryRun 下 `Invoke-Step` 第 136 行早返回，`Wait-NetworkReady` 不会执行：`-DryRun -SkipBackup -Deep -DisableTun` 实跑 102 行输出中「等待网络恢复」/ `renew` / 「等待 20 秒」均为 0 行，三步均记「演练」。
+
+#### C3 回归脚本（`powershell.exe -NoProfile -ExecutionPolicy Bypass -File tests\regress.ps1`）
+
+**110 PASS / 0 FAIL，RESULT: PASS**，38.6 s，非管理员。JSON 形状（含 `FindingsAfter`）、DryRun 零写、`-Diag` 不备份、`-BackupOnly` 10 文件、梯子判定 / 代理存活 / RDP 单测、`StrictMode Latest` 下 `-Diag` 无报错全部通过；`DryRun+Deep` 的 Actions 为 7 步全「演练」。
+
+#### C4 客户端（CreateProcess，`UseShellExecute=false`）
+
+`--noelevate --dryrun --nomsg --autorun deep --selfshot <png> --trace <log>`：首次 hwnd 256 ms 出现，**退出码 0**（7.1 s），stderr 无内容，无残留进程。轨迹：`engine ready at …\engine\NetFix.ps1 (65238 bytes, need=False)`、`dpiK=1.50 bounds 1492×1106`、`RunMode end mode=deep code=0 rows=18 after=18 failed=0 skipped=0 ms=6694`、`selfshot -> Close()`。沙箱下 exe 写不了 `%TEMP%`（PNG / 轨迹改放可写的 `engine\` 目录后取到，用后已删除）。`DrawToBitmap` 截图像素统计：底色 `14161B` 447 858、卡片 `1E2128` 899 721、WARN 行 `3A2E16` 31 212（非管理员提示）、绿 `22C55E` 11 673、琥珀 `F59E0B` 13 464、蓝 `3B82F6` 9 468、FAIL 行 `3A1D1F` 0（演练无失败步骤）；日志底 `0F1115` 为 0 属 `DrawToBitmap` 不渲染 RichTextBox 的已知限制。
+
+#### C5 release 与 GitHub
+
+- `release\NetFix-v1.2.1-win-x64.zip`：82 071 B，条目恰为 `NetFix.exe / NetFix.ps1 / NetFix.bat / NetFix-Diag.bat / README.md` 5 个，每个条目与仓库文件 SHA256 相同。
+- `SHA256SUMS.txt`：`487d5c6b1f181374d65818e40480322ba8dfc1e6b5c0e181abf6600c3422aba9 *NetFix-v1.2.1-win-x64.zip`，与 `Get-FileHash` 一致。
+- exe：文件版本 1.2.1.0，`Assembly.GetManifestResourceStream("NetFix.ps1")` 读出 65 238 字节，与磁盘 `NetFix.ps1` 逐字节一致，BOM `EF BB BF` 完好。
+- GitHub（`gh` 2.96.0）：`v1.2.1` 已发布（非 draft / 非 prerelease，2026-12-17 10:16 UTC），资产 `NetFix-v1.2.1-win-x64.zip` 82 071 B、`NetFix.exe` 400 384 B、`SHA256SUMS.txt` 93 B，下载后与仓库 zip / exe / SUMS 哈希逐一相同；发布说明中的 SHA256 与实际一致。仓库描述、10 个 topics 正常，首页 README 14 996 B 与本地 README 一致。发布说明写有「现按输出内容判定」，与 S1 的实际行为不符，修复后需同步更新发布说明。
+
+#### C6 其他
+
+- hosts：对本机 `hosts` 用第 564 行正则实测，13 条非注释行中计入 12 条；被排除的是带 BOM / 零宽字符前缀、含 `127.0.0.1 store.ubisoft.com` 的注释行（18:10 日志 L136 混入的那条）。
+- `Run` 过滤：`netsh winhttp show proxy` 与 `ipconfig /all` 的原始空行（长度 0）、`RemoteException`、`More help` 均被第 96 行滤掉；残余噪音见 B6。
+- `PS>TerminatingError` 复现：与引擎相同的 `powershell.exe -Command` + `Start-Transcript` + try/catch 下，转录文件含该行，stdout 0 行。
+- `sc enumdepend`：NlaSvc 0 个依赖项；netprofm 1 个（`NcdAutoSetup`，已停止）；Dnscache 4 个（含 `RemoteAccess`、`RasMan`，均已停止）。
+- 本轮改动未引入新问题：BOM 完好；`Restart-Service -WarningAction`、`Get-NetIPAddress -AddressFamily` 等均为 5.1 可用参数；`Set-StrictMode -Version Latest` 无未定义变量；JSON 字段集合不变；C# 5 编译通过（exe 由系统 csc 4.0.30319 生成且晚于源码）。
+
+---
+
+### 必须修清单
+
+1. **S1** `NetFix.ps1` 第 737 行判定正则改为 `(?i)\bOK\b|Succ?essfully|成功`（已用用户机器的真实输出验证），修后 `build.ps1 -Release` 重新生成 exe 与 zip，重新发布并更正发布说明。
+2. 随 S1 一起把 C1 的 12 个样本与 C2 的 `Wait-NetworkReady` 桩测试加进 `tests\regress.ps1`（B5），避免再漏。
+
+建议同轮处理：G1（恢复中 DNS / 默认路由降为 WARN）、G2（验证阶段恢复中用 WARN）；B1（`Restart-Service` 加超时、Dnscache 失败可见）。

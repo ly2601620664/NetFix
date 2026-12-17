@@ -15,6 +15,9 @@
                                                   回环与非回环代理的 TCP 存活测试 ≤300ms；RDP 会话判定；本机 Diag 不因后台服务记 WARN
       9. -Diag（不带 -SkipBackup）                不创建 backup-* 目录，BackupDir 为空
       10. -BackupOnly                             10 个备份文件齐全（含 env-proxy.json / nrpt.json / portproxy.nsh）
+      11. netsh 重置输出判定样本（S1）             12 个样本（含 netsh 真实拼写 Sucessfully、中英文成功/失败样本）全部符合预期
+      12. 网络恢复中 FAIL 降级（G1）               ConvertTo-RecoveringFinding：恢复中 FAIL→WARN+后缀+建议；非恢复中原口径；OK/WARN 不动
+      13. 服务重启带超时（B1）                     Restart-ServiceWithTimeout：不存在的服务快速失败、≤15s、无残留作业
 .EXAMPLE
     powershell.exe -NoProfile -ExecutionPolicy Bypass -File tests\regress.ps1
     pwsh -File tests\regress.ps1   # 非 5.1 时会自动用 powershell.exe 重新启动自身
@@ -322,6 +325,63 @@ Assert 'BackupOnly: JSON BackupDir 指向备份目录' ($bkDir -and (Test-Path $
 Assert 'BackupOnly: 10 个备份文件齐全' ($missing.Count -eq 0) $(if($missing.Count){ '缺 ' + ($missing -join ',') } else { '全部存在' })
 Assert 'BackupOnly: Findings/Actions 为空数组' ($j -and @($j.Findings).Count -eq 0 -and @($j.Actions).Count -eq 0) ''
 Assert 'BackupOnly: FindingsAfter 为空数组' ($j -and (@($j.FindingsAfter).Count -eq 0) -and ($j.FindingsAfter -is [System.Array])) ''
+
+# ---------- 11. netsh 重置输出判定样本（S1）----------
+Write-Host ''
+Write-Host '-- 11. netsh 重置输出判定样本（Test-NetshOutput，12 个）' -ForegroundColor Yellow
+$fnText = Get-EngineFunctionText 'Test-NetshOutput'
+if(-not $fnText){ Assert 'netsh 判定: 可提取 Test-NetshOutput' $false '未找到函数定义' } else { Invoke-Expression $fnText }
+$samples = @(
+    @{ Name = 'netsh 真实拼写 Sucessfully（用户 18:10 日志原文）'; Text = "Sucessfully reset the Winsock Catalog.`nYou must restart the computer in order to complete the reset."; Expect = $true },
+    @{ Name = 'Successfully 正确拼写'; Text = 'Successfully reset the Winsock Catalog.'; Expect = $true },
+    @{ Name = 'Resetting Compartment, OK!'; Text = "Resetting Compartment Forwarding, OK!`nResetting Compartment, OK!`nResetting Control Protocol, OK!"; Expect = $true },
+    @{ Name = 'Reset of all TCP parameters OK! / Ok.'; Text = "Reset of all TCP parameters OK!`nOk."; Expect = $true },
+    @{ Name = '中文 成功地重置了 Winsock 目录'; Text = "成功地重置了 Winsock 目录。`n你必须重新启动计算机才能完成重置。"; Expect = $true },
+    @{ Name = '中文 重置操作已成功完成'; Text = '重置操作已成功完成。'; Expect = $true },
+    @{ Name = '命令不存在'; Text = 'The following command was not found: winsock resetx.'; Expect = $false },
+    @{ Name = '中文 重置失败'; Text = '重置失败。'; Expect = $false },
+    @{ Name = '需要提权'; Text = 'The requested operation requires elevation (Run as administrator).'; Expect = $false },
+    @{ Name = '空输出'; Text = ''; Expect = $false },
+    @{ Name = 'OK 但含 failed'; Text = "Resetting Compartment, OK!`nOperation failed."; Expect = $false },
+    @{ Name = '仅重启提示、无成功标记'; Text = 'You must restart the computer in order to complete the reset.'; Expect = $false }
+)
+$idx = 0
+foreach($s in $samples){
+    $idx++
+    $got = Test-NetshOutput $s.Text
+    Assert ('netsh 判定 ' + $idx + '/12: ' + $s.Name) ([bool]$got -eq [bool]$s.Expect) ('期望 ' + $s.Expect + ' 实际 ' + $got)
+}
+
+# ---------- 12. 网络恢复中 FAIL 降级（G1）----------
+Write-Host ''
+Write-Host '-- 12. 网络恢复中 FAIL 降级（ConvertTo-RecoveringFinding）' -ForegroundColor Yellow
+$fnText = Get-EngineFunctionText 'ConvertTo-RecoveringFinding'
+if(-not $fnText){ Assert 'G1: 可提取 ConvertTo-RecoveringFinding' $false '未找到函数定义' } else { Invoke-Expression $fnText }
+if($fnText){
+    $rf = ConvertTo-RecoveringFinding 'FAIL' '223.5.5.5 (不可达)' '重置为自动获取' $true
+    Assert 'G1: 恢复中 DNS 不可达 FAIL → WARN + 后缀 + 建议' (($rf.Status -eq 'WARN') -and ($rf.Detail -eq '223.5.5.5 (不可达)（网络恢复中）') -and ($rf.Advice -eq '1–2 分钟后重新诊断')) ($rf.Status + ' / ' + $rf.Detail)
+    $rf = ConvertTo-RecoveringFinding 'FAIL' '无' '检查网卡 / DHCP / -Renew' $true
+    Assert 'G1: 恢复中 默认路由缺失 FAIL → WARN' (($rf.Status -eq 'WARN') -and ($rf.Detail -eq '无（网络恢复中）')) ($rf.Status + ' / ' + $rf.Detail)
+    $rf = ConvertTo-RecoveringFinding 'FAIL' '223.5.5.5 (不可达)' '重置为自动获取' $false
+    Assert 'G1: 非恢复中 FAIL 原口径不变' (($rf.Status -eq 'FAIL') -and ($rf.Detail -eq '223.5.5.5 (不可达)') -and ($rf.Advice -eq '重置为自动获取')) ($rf.Status + ' / ' + $rf.Detail)
+    $rf = ConvertTo-RecoveringFinding 'OK' '8.8.8.8 (20ms)' '' $true
+    Assert 'G1: 恢复中 OK/WARN 不改动' (($rf.Status -eq 'OK') -and ($rf.Detail -eq '8.8.8.8 (20ms)')) ($rf.Status + ' / ' + $rf.Detail)
+}
+
+# ---------- 13. 服务重启带超时（B1）----------
+Write-Host ''
+Write-Host '-- 13. Restart-ServiceWithTimeout（不存在的服务应快速失败、≤15s、无残留作业）' -ForegroundColor Yellow
+$fnText = Get-EngineFunctionText 'Restart-ServiceWithTimeout'
+if(-not $fnText){ Assert 'B1: 可提取 Restart-ServiceWithTimeout' $false '未找到函数定义' } else { Invoke-Expression $fnText }
+if($fnText){
+    $sw = [Diagnostics.Stopwatch]::StartNew()
+    $rs = Restart-ServiceWithTimeout -Name 'NetFixNoSuchService' -TimeoutSec 8
+    $msSvc = $sw.ElapsedMilliseconds
+    Assert 'B1: 不存在的服务 → Ok=false 且有原因' (($rs.Ok -eq $false) -and (-not [string]::IsNullOrEmpty([string]$rs.Reason))) ([string]$rs.Reason)
+    Assert 'B1: 耗时 ≤ 15 秒（8 秒超时 + 作业开销）' ($msSvc -lt 15000) ($msSvc.ToString() + 'ms')
+    $jobLeft = @(Get-Job -ErrorAction SilentlyContinue).Count
+    Assert 'B1: 无残留后台作业' ($jobLeft -eq 0) ('残留 ' + $jobLeft + ' 个')
+}
 
 # ---------- 汇总 ----------
 Write-Host ''

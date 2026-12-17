@@ -56,7 +56,7 @@ if(-not $BackupRoot){
     $BackupRoot = Join-Path $base 'NetFix'
 }
 
-$script:EngineVersion = '1.2.1'
+$script:EngineVersion = '1.2.2'
 $script:DryRun   = [bool]$DryRun
 $script:Deep     = [bool]$Deep
 $script:IsAdmin  = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
@@ -323,6 +323,48 @@ function Wait-NetworkReady {
         Start-Sleep -Seconds 1
     }
 }
+# 纯函数：按 netsh reset 的输出内容判定是否成功（退出码不可靠）。成功标记：OK / Successfully（含 netsh 自身拼错的 Sucessfully）/ 成功；出现 failed / 失败则判失败
+function Test-NetshOutput {
+    param([string]$Text)
+    $t = [string]$Text
+    $good = [bool]($t -match '(?i)\bOK\b|Succ?essfully|成功')
+    $bad  = [bool]($t -match '(?i)\bfailed\b|失败')
+    return ($good -and -not $bad)
+}
+# 纯函数：网络恢复中（网卡刚重载）时，把“不可达 / 缺失”类 FAIL 降为 WARN 并追加后缀；非恢复状态原样返回
+function ConvertTo-RecoveringFinding {
+    param([string]$Status,[string]$Detail,[string]$Advice,[bool]$Recovering,[string]$Suffix = '（网络恢复中）')
+    if(-not $Recovering){ return @{ Status = $Status; Detail = $Detail; Advice = $Advice } }
+    if($Status -eq 'FAIL'){ return @{ Status = 'WARN'; Detail = ($Detail + $Suffix); Advice = '1–2 分钟后重新诊断' } }
+    return @{ Status = $Status; Detail = $Detail; Advice = $Advice }
+}
+# 重启服务：Stop-Service / Start-Service 只作用于目标服务（不用 -Force 连带停止依赖服务），整体 TimeoutSec 超时（Start-Job + Wait-Job -Timeout，超时 Stop-Job）。返回 @{Ok;Reason}
+function Restart-ServiceWithTimeout {
+    param([string]$Name,[int]$TimeoutSec = 8)
+    $job = Start-Job -ArgumentList @($Name, $TimeoutSec) -ScriptBlock {
+        param($svcName,$tsec)
+        try {
+            $svc = Get-Service -Name $svcName -ErrorAction Stop
+            if($svc.Status -ne 'Stopped'){ Stop-Service -Name $svcName -ErrorAction Stop }
+            $svc.WaitForStatus([System.ServiceProcess.ServiceControllerStatus]::Stopped, [TimeSpan]::FromSeconds($tsec))
+            Start-Service -Name $svcName -ErrorAction Stop
+            $svc.WaitForStatus([System.ServiceProcess.ServiceControllerStatus]::Running, [TimeSpan]::FromSeconds($tsec))
+            return 'OK'
+        } catch { return ('ERR: ' + $_.Exception.Message) }
+    }
+    try {
+        if(-not (Wait-Job $job -Timeout $TimeoutSec)){ Stop-Job $job -ErrorAction SilentlyContinue; return @{ Ok = $false; Reason = ('超时 ' + $TimeoutSec + ' 秒未完成') } }
+        $out = @(Receive-Job $job -ErrorAction SilentlyContinue)
+        $txt = (@($out) | ForEach-Object { [string]$_ }) -join ' '
+        if($txt -eq 'OK'){ return @{ Ok = $true; Reason = '' } }
+        return @{ Ok = $false; Reason = $txt }
+    } finally { Remove-Job $job -Force -ErrorAction SilentlyContinue }
+}
+# 验证阶段的失败输出：网络恢复中用琥珀 WARN（暂无法验证），否则红色 FAIL
+function Write-VerifyFail {
+    param([string]$Message)
+    if($script:NetRecovering){ Wr ($Message + '（网络恢复中，暂无法验证，1–2 分钟后复查）') } else { Bad $Message }
+}
 function Invoke-WinInetRefresh {
     try {
         Add-Type -Namespace Win32 -Name Inet -MemberDefinition '[DllImport("wininet.dll", SetLastError=true)] public static extern bool InternetSetOption(IntPtr hInternet, int dwOption, IntPtr lpBuffer, int dwBufferLength);' -ErrorAction SilentlyContinue
@@ -345,7 +387,7 @@ function Parse-WinHttpText {
 function Show-Banner {
     Write-Host ''
     Write-Host '  ╔══════════════════════════════════════════════════╗' -ForegroundColor Cyan
-    Write-Host '  ║  NetFix · 梯子残留网络一键修复  v1.2 (免重启)     ║' -ForegroundColor Cyan
+    Write-Host ('  ║  NetFix · 梯子残留网络一键修复  v' + $script:EngineVersion + ' (免重启)    ║') -ForegroundColor Cyan
     Write-Host '  ╚══════════════════════════════════════════════════╝' -ForegroundColor Cyan
     $mode = '修复'; if($Diag){ $mode = '仅诊断' } elseif($DryRun){ $mode = '演练(不修改)' } elseif($BackupOnly){ $mode = '仅备份' }
     $deepTxt = '否'; if($Deep){ $deepTxt = '是' }
@@ -461,7 +503,12 @@ function Invoke-Diagnose {
             AddFinding ("DNS " + $a.Name) 'FAIL' ($srv -join ',') '重置为自动获取'
         } else {
             $lat = Measure-DnsLatency $srv[0]
-            if($lat -ge 3000){ Bad ("网卡 " + $a.Name + " DNS " + ($srv -join ',') + " 不可达（" + $lat + "ms 无响应）"); AddFinding ("DNS " + $a.Name) 'FAIL' (($srv -join ',') + ' (不可达)') '重置为自动获取' }
+            if($lat -ge 3000){
+                $rf = ConvertTo-RecoveringFinding 'FAIL' (($srv -join ',') + ' (不可达)') '重置为自动获取' ([bool]$script:NetRecovering)
+                if($rf.Status -eq 'WARN'){ Wr ("网卡 " + $a.Name + " DNS " + ($srv -join ',') + " 不可达（" + $lat + "ms 无响应）（网络恢复中，稍后重新诊断）") }
+                else { Bad ("网卡 " + $a.Name + " DNS " + ($srv -join ',') + " 不可达（" + $lat + "ms 无响应）") }
+                AddFinding ("DNS " + $a.Name) $rf.Status $rf.Detail $rf.Advice
+            }
             elseif($lat -gt 1200){ Wr ("网卡 " + $a.Name + " DNS " + ($srv -join ',') + " 响应慢 " + $lat + "ms（网慢来源）"); AddFinding ("DNS " + $a.Name) 'WARN' (($srv -join ',') + ' (' + $lat + 'ms)') '换更快的 DNS 或重置' }
             else { Ok ("网卡 " + $a.Name + " DNS " + ($srv -join ',') + " (" + $lat + "ms)"); AddFinding ("DNS " + $a.Name) 'OK' (($srv -join ',') + ' (' + $lat + 'ms)') '' }
         }
@@ -490,11 +537,19 @@ function Invoke-Diagnose {
     $fake = @(Get-NetRoute -AddressFamily IPv4 -ErrorAction SilentlyContinue | Where-Object { $_.DestinationPrefix -like '198.18.*' -or $_.DestinationPrefix -like '198.19.*' -or $_.NextHop -like '198.18.*' })
     if($fake.Count){ Bad ("fake-ip(198.18.x) 残留路由 " + $fake.Count + " 条"); AddFinding 'fake-ip 路由' 'WARN' (($fake | ForEach-Object { $_.DestinationPrefix }) -join ',') '删除' }
     $defaults = @(Get-NetRoute -AddressFamily IPv4 -DestinationPrefix '0.0.0.0/0' -ErrorAction SilentlyContinue)
-    if(-not ($defaults.Count)){ Bad '没有默认路由！'; AddFinding '默认路由' 'FAIL' '无' '检查网卡 / DHCP / -Renew' }
+    if(-not ($defaults.Count)){
+        $rf = ConvertTo-RecoveringFinding 'FAIL' '无' '检查网卡 / DHCP / -Renew' ([bool]$script:NetRecovering)
+        if($rf.Status -eq 'WARN'){ Wr ('没有默认路由（网络恢复中，稍后重新诊断）') } else { Bad '没有默认路由！' }
+        AddFinding '默认路由' $rf.Status $rf.Detail $rf.Advice
+    }
     else {
         $dead = @()
         foreach($d in $defaults){ $ad = Get-NetAdapter -InterfaceIndex $d.InterfaceIndex -ErrorAction SilentlyContinue; if(-not $ad -or $ad.Status -ne 'Up'){ $dead += $d.InterfaceAlias } }
-        if($dead.Count){ Bad ("默认路由绑在已断开的网卡: " + ($dead -join ',')); AddFinding '默认路由' 'FAIL' ($dead -join ',') '删除死路由' }
+        if($dead.Count){
+            $rf = ConvertTo-RecoveringFinding 'FAIL' ($dead -join ',') '删除死路由' ([bool]$script:NetRecovering)
+            if($rf.Status -eq 'WARN'){ Wr ("默认路由暂绑在未就绪的网卡上: " + ($dead -join ',') + "（网络恢复中，稍后重新诊断）") } else { Bad ("默认路由绑在已断开的网卡: " + ($dead -join ',')) }
+            AddFinding '默认路由' $rf.Status $rf.Detail $rf.Advice
+        }
         else { Ok ("默认路由 " + $defaults.Count + " 条，走 " + (($defaults | ForEach-Object { $_.InterfaceAlias }) -join ',')); AddFinding '默认路由' 'OK' (($defaults | ForEach-Object { $_.InterfaceAlias }) -join ',') '' }
     }
 
@@ -734,7 +789,7 @@ function Invoke-Repair {
                 try {
                     $o = @(& netsh @c 2>&1)
                     $txt = (@($o) | ForEach-Object { [string]$_ }) -join "`n"
-                    $good = ([bool]($txt -match '(?i)\bOK\b|Successfully|成功')) -and (-not [bool]($txt -match '(?i)\bfailed\b|失败'))
+                    $good = (Test-NetshOutput $txt)
                     @($o) | ForEach-Object { ([string]$_).Trim() } | Where-Object { $_ -and $_ -notmatch 'More help|RemoteException|^\.+$' } | Select-Object -First 3 | ForEach-Object { Inf ("      " + $_) }
                     if(-not $good){ $okAll = $false; Wr ("  " + $label + " 未见成功标记") }
                 } catch { $okAll = $false; Wr ("  " + $label + " 异常: " + $_.Exception.Message) }
@@ -767,13 +822,21 @@ function Invoke-Repair {
 
     Inf '→ 重启网络服务'
     [void](Invoke-Step '重启网络服务' 'Dnscache（NlaSvc / netprofm 尽力而为）' -Admin -Body {
-        # NlaSvc / netprofm 在新系统上受保护，net stop 会报 2191/2189；改为 Restart-Service 尽力而为，失败不记失败
-        $restarted = @()
+        # 只重启目标服务本身（不用 -Force 连带停依赖服务），每个服务 8 秒超时；Dnscache 失败要可见，NlaSvc / netprofm 受系统保护时尽力而为、不记失败
+        $restarted = @(); $failed = @()
         foreach($svc in 'Dnscache','NlaSvc','netprofm'){
-            try { Restart-Service -Name $svc -Force -ErrorAction Stop -WarningAction SilentlyContinue; $restarted += $svc }
-            catch { Inf ("  服务 " + $svc + " 受系统保护或被依赖服务占用，未能重启（可忽略，网卡重载已触发网络状态刷新）") }
+            $r = Restart-ServiceWithTimeout -Name $svc -TimeoutSec 8
+            if($r.Ok){ $restarted += $svc }
+            else {
+                $failed += $svc
+                if($svc -eq 'Dnscache'){ Wr ("  Dnscache 未能重启: " + $r.Reason + "（DNS 缓存可能未刷新，可稍后手动重启该服务）") }
+                else { Inf ("  服务 " + $svc + " 未能重启: " + $r.Reason + "（受系统保护或被依赖服务占用，可忽略）") }
+            }
         }
-        if($restarted.Count){ $script:StepNote = ('已重启: ' + ($restarted -join ', ')) }
+        $note = ''
+        if($restarted.Count){ $note = ('已重启: ' + ($restarted -join ', ')) }
+        if($failed -contains 'Dnscache'){ if($note){ $note += '；' }; $note += '未能重启: Dnscache' }
+        if($note){ $script:StepNote = $note }
         return $true
     })
 
@@ -792,14 +855,14 @@ function Invoke-Verify {
     try {
         $t = [Net.Dns]::GetHostAddressesAsync('www.baidu.com')
         $sw = [Diagnostics.Stopwatch]::StartNew()
-        if($t.Wait(5000) -and $t.Result.Length -gt 0){ $sw.Stop(); Ok ("DNS 解析 www.baidu.com 成功 (" + $sw.ElapsedMilliseconds + "ms)") } else { Bad 'DNS 解析失败（5 秒无结果）' }
-    } catch { Bad 'DNS 解析失败' }
+        if($t.Wait(5000) -and $t.Result.Length -gt 0){ $sw.Stop(); Ok ("DNS 解析 www.baidu.com 成功 (" + $sw.ElapsedMilliseconds + "ms)") } else { Write-VerifyFail 'DNS 解析失败（5 秒无结果）' }
+    } catch { Write-VerifyFail 'DNS 解析失败' }
     foreach($u in 'http://connect.rom.miui.com/generate_204','https://www.baidu.com'){
         try {
             $sw = [Diagnostics.Stopwatch]::StartNew()
             $r = Invoke-WebRequest -Uri $u -UseBasicParsing -TimeoutSec 10 -ErrorAction Stop
             $sw.Stop(); Ok ("HTTP " + $u + " -> " + $r.StatusCode + " (" + $sw.ElapsedMilliseconds + "ms)")
-        } catch { Bad ("HTTP " + $u + " 失败: " + $_.Exception.Message) }
+        } catch { Write-VerifyFail ("HTTP " + $u + " 暂不可达: " + $_.Exception.Message) }
     }
 }
 
