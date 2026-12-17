@@ -56,7 +56,7 @@ if(-not $BackupRoot){
     $BackupRoot = Join-Path $base 'NetFix'
 }
 
-$script:EngineVersion = '1.2.0'
+$script:EngineVersion = '1.2.1'
 $script:DryRun   = [bool]$DryRun
 $script:Deep     = [bool]$Deep
 $script:IsAdmin  = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
@@ -92,7 +92,9 @@ function Run {
     try {
         $o = & $Exe @ArgList 2>&1
         $c = $LASTEXITCODE
-        if($o){ @($o) | Select-Object -First 3 | ForEach-Object { Inf ("      " + $_) } }
+        if($o){
+            @($o) | ForEach-Object { ([string]$_).Trim() } | Where-Object { $_ -and $_ -notmatch 'More help|RemoteException|^\.+$' } | Select-Object -First 3 | ForEach-Object { Inf ("      " + $_) }
+        }
         return ($c -eq 0)
     } catch { Wr ("运行失败 " + $Exe + ": " + $_.Exception.Message); return $false }
 }
@@ -295,17 +297,31 @@ function Test-RemoteSession {
 }
 # 网卡重载后等待网络恢复：至少等 MinWaitSec，最多 TimeoutSec，直到存在 Up 网卡上的默认路由
 function Wait-NetworkReady {
-    param([int]$MinWaitSec = 4,[int]$TimeoutSec = 15)
+    param([int]$MinWaitSec = 5,[int]$TimeoutSec = 60,[string[]]$AdapterNames = @())
     $sw = [Diagnostics.Stopwatch]::StartNew()
     Start-Sleep -Seconds $MinWaitSec
-    while($sw.ElapsedMilliseconds -lt ($TimeoutSec * 1000)){
+    $renewed = $false; $lastProgress = -100
+    while($true){
         $def = @(Get-NetRoute -AddressFamily IPv4 -DestinationPrefix '0.0.0.0/0' -ErrorAction SilentlyContinue)
-        $up = $false
-        foreach($d in $def){ $ad = Get-NetAdapter -InterfaceIndex $d.InterfaceIndex -ErrorAction SilentlyContinue; if($ad -and $ad.Status -eq 'Up'){ $up = $true } }
-        if($up){ return $true }
+        $ready = $false
+        foreach($d in $def){
+            $ad = Get-NetAdapter -InterfaceIndex $d.InterfaceIndex -ErrorAction SilentlyContinue
+            if($ad -and $ad.Status -eq 'Up'){
+                # 必须拿到非 APIPA(169.254.x) 的 IPv4，否则 Wi-Fi 刚连上但 DHCP 还没完成，验证会误报
+                $ip = @(Get-NetIPAddress -InterfaceIndex $d.InterfaceIndex -AddressFamily IPv4 -ErrorAction SilentlyContinue | Where-Object { $_.IPAddress -notlike '169.254.*' -and $_.IPAddress -ne '0.0.0.0' })
+                if($ip.Count -gt 0){ $ready = $true }
+            }
+        }
+        if($ready){ return $true }
+        $el = [int]$sw.Elapsed.TotalSeconds
+        if($el -ge $TimeoutSec){ return $false }
+        if(-not $renewed -and $el -ge 20 -and $AdapterNames.Count -gt 0){
+            $renewed = $true
+            foreach($an in $AdapterNames){ Inf ("  等待 20 秒仍未拿到 IPv4，尝试 DHCP 续租 " + $an); [void](Run 'ipconfig' @('/renew', $an)) }
+        }
+        if(($el - $lastProgress) -ge 10){ $lastProgress = $el; Inf ("  等待网络恢复…已等待 " + $el + " 秒（Wi-Fi 重连 + DHCP 通常需要 10–60 秒）") }
         Start-Sleep -Seconds 1
     }
-    return $false
 }
 function Invoke-WinInetRefresh {
     try {
@@ -545,7 +561,7 @@ function Invoke-Diagnose {
     $h = $null
     try { $h = @([IO.File]::ReadAllLines((Join-Path $env:SystemRoot 'System32\drivers\etc\hosts'), [Text.Encoding]::UTF8)) } catch { $h = $null }
     $map = @(); if($null -ne $h){ $map = @($h | Where-Object { $_ -notmatch '^\s*#' -and $_ -notmatch '^\s*$' }) }
-    $susp = @($map | Where-Object { $_ -notmatch '^\s*(127\.0\.0\.1|::1)\s+(localhost|localhost\.localdomain)\s*$' })
+    $susp = @($map | Where-Object { $_ -match '^\s*(?:\d{1,3}\.){3}\d{1,3}\s+\S+' -and $_ -notmatch '^\s*(127\.0\.0\.1|::1)\s+(localhost|localhost\.localdomain)\s*$' })
     if($susp.Count){
         Wr ("hosts 有 " + $susp.Count + " 条自定义映射（默认保留，不动用户配置）")
         $disp = @($susp | Select-Object -First 3 | ForEach-Object { (($_ -replace '[^\x20-\x7E]','') -replace '\s+',' ').Trim() })
@@ -561,6 +577,7 @@ function Invoke-Diagnose {
     if($okDns -and $okHttp){ Ok '当前网络：DNS 解析 + HTTP 均通'; AddFinding '连通性' 'OK' 'DNS+HTTP 通' '' }
     elseif($okDns){ Wr 'DNS 通但 HTTP 不通（多半是代理残留）'; AddFinding '连通性' 'WARN' 'DNS 通 / HTTP 不通' '修复代理' }
     elseif($okHttp){ Wr 'HTTP 通但本机 DNS 失败（解析慢/失败 → 网慢）'; AddFinding '连通性' 'WARN' 'HTTP 通 / DNS 失败' '修复 DNS' }
+    elseif($script:NetRecovering){ Wr '网络仍在恢复中（网卡刚重载）：暂时无法确认连通性，请 1–2 分钟后再诊断'; AddFinding '连通性' 'WARN' '网络恢复中（网卡刚重载）' '1–2 分钟后重新诊断' }
     else { Bad '当前完全无法上网'; AddFinding '连通性' 'FAIL' 'DNS+HTTP 均不通' '执行修复' }
 }
 
@@ -711,13 +728,25 @@ function Invoke-Repair {
         Inf '→ 深度模式：重置 Winsock / TCP-IP 栈（替代重启的核心步骤）'
         [void](Invoke-Step '重置 Winsock/TCP 栈' 'winsock / int ip / tcp / ipv4 / ipv6 reset' -Admin -Body {
             $okAll = $true
-            foreach($c in @(@('winsock','reset'),@('int','ip','reset'),@('int','tcp','reset'),@('int','ipv4','reset'),@('int','ipv6','reset'))){ if(-not (Run 'netsh' $c)){ $okAll = $false } }
+            # netsh 的 tcp/ipv4/ipv6 reset 在成功时也可能返回非 0 退出码，按输出内容判定而非退出码
+            foreach($c in @(@('winsock','reset'),@('int','ip','reset'),@('int','tcp','reset'),@('int','ipv4','reset'),@('int','ipv6','reset'))){
+                $label = 'netsh ' + ($c -join ' ')
+                try {
+                    $o = @(& netsh @c 2>&1)
+                    $txt = (@($o) | ForEach-Object { [string]$_ }) -join "`n"
+                    $good = ([bool]($txt -match '(?i)\bOK\b|Successfully|成功')) -and (-not [bool]($txt -match '(?i)\bfailed\b|失败'))
+                    @($o) | ForEach-Object { ([string]$_).Trim() } | Where-Object { $_ -and $_ -notmatch 'More help|RemoteException|^\.+$' } | Select-Object -First 3 | ForEach-Object { Inf ("      " + $_) }
+                    if(-not $good){ $okAll = $false; Wr ("  " + $label + " 未见成功标记") }
+                } catch { $okAll = $false; Wr ("  " + $label + " 异常: " + $_.Exception.Message) }
+            }
+            Inf '  netsh 提示「需要重启才能完成重置」属正常：下一步重载网卡驱动栈替代重启'
             return $okAll
         })
         if(-not $NoReload){
             Inf '→ 重载物理网卡驱动栈（免重启）'
             $phys = @(Get-NetAdapter -ErrorAction SilentlyContinue | Where-Object { $_.Status -eq 'Up' -and -not (Test-TunAdapter $_) })
-            $physNames = @($phys | ForEach-Object { $_.Name }) -join ','
+            $physNameArr = @($phys | ForEach-Object { $_.Name })
+            $physNames = $physNameArr -join ','
             if(Test-RemoteSession){
                 Wr '  当前为远程桌面会话：跳过网卡重载（重载会切断远程连接）；需要重载请在本机操作台运行'
                 AddAction '网卡重载（免重启）' ($physNames + '；远程会话跳过') '跳过(RDP 会话)'
@@ -726,8 +755,8 @@ function Invoke-Repair {
                     $n = 0
                     foreach($a in $phys){ Restart-NetAdapter -Name $a.Name -Confirm:$false -ErrorAction Stop; $n++ }
                     if($n -gt 0){
-                        # 重载后至少等 4 秒、最多 15 秒，直到有 Up 网卡上的默认路由再进入验证
-                        if(-not (Wait-NetworkReady 4 15)){ $script:NetRecovering = $true; $script:StepNote = ($n.ToString() + ' 块网卡；15 秒内网络未恢复') }
+                        # 重载后至少等 5 秒、最多 60 秒，直到有 Up 网卡拿到 IPv4 且存在默认路由再进入验证（Wi-Fi 重连 + DHCP 通常 10–60 秒）
+                        if(-not (Wait-NetworkReady 5 60 $physNameArr)){ $script:NetRecovering = $true; $script:StepNote = ($n.ToString() + ' 块网卡；60 秒内网络未恢复') }
                         else { $script:StepNote = ($n.ToString() + ' 块网卡，网络已恢复') }
                     }
                     return $true
@@ -737,8 +766,14 @@ function Invoke-Repair {
     }
 
     Inf '→ 重启网络服务'
-    [void](Invoke-Step '重启网络服务' 'Dnscache / NlaSvc / netprofm' -Admin -Body {
-        foreach($svc in 'Dnscache','NlaSvc','netprofm'){ [void](Run 'net' @('stop',$svc,'/y')); [void](Run 'net' @('start',$svc)) }
+    [void](Invoke-Step '重启网络服务' 'Dnscache（NlaSvc / netprofm 尽力而为）' -Admin -Body {
+        # NlaSvc / netprofm 在新系统上受保护，net stop 会报 2191/2189；改为 Restart-Service 尽力而为，失败不记失败
+        $restarted = @()
+        foreach($svc in 'Dnscache','NlaSvc','netprofm'){
+            try { Restart-Service -Name $svc -Force -ErrorAction Stop -WarningAction SilentlyContinue; $restarted += $svc }
+            catch { Inf ("  服务 " + $svc + " 受系统保护或被依赖服务占用，未能重启（可忽略，网卡重载已触发网络状态刷新）") }
+        }
+        if($restarted.Count){ $script:StepNote = ('已重启: ' + ($restarted -join ', ')) }
         return $true
     })
 
@@ -753,7 +788,7 @@ function Invoke-Repair {
 
 function Invoke-Verify {
     Step '3/3  验证'
-    if($script:NetRecovering){ Wr '网卡重载后 15 秒内网络尚未恢复：以下验证结果可能不准确，请稍后手动测试' }
+    if($script:NetRecovering){ Wr '网卡重载后 60 秒内网络尚未恢复：以下验证结果可能不准确。Wi-Fi 重连 + DHCP 通常需 10–60 秒，请 2 分钟后运行 NetFix-Diag.bat 复查；仍不通再重启电脑' }
     try {
         $t = [Net.Dns]::GetHostAddressesAsync('www.baidu.com')
         $sw = [Diagnostics.Stopwatch]::StartNew()

@@ -1,4 +1,4 @@
-# NetFix v1.2.0 · 梯子残留网络一键修复（免重启）
+# NetFix v1.2.1 · 梯子残留网络一键修复（免重启）
 
 梯子 / VPN / 代理 / 加速器退出之后上不了网、网速变慢、非要重启电脑才恢复 —— NetFix 一键修复。
 修复前自动备份、支持一键回滚；免安装、单文件、零依赖，只用 Windows 自带的 PowerShell 5.1 与 .NET Framework。
@@ -13,8 +13,8 @@
 
 ## 下载与安装
 
-- **普通用户**：到 [Releases](https://github.com/ly2601620664/NetFix/releases/latest) 下载 `NetFix-v1.2.0-win-x64.zip`，解压后双击 `NetFix.exe`（包内附带命令行入口和本说明）
-- 校验下载完整性：包内/发布页附有 `SHA256SUMS.txt`，可用 `CertUtil -hashFile NetFix-v1.2.0-win-x64.zip SHA256` 比对
+- **普通用户**：到 [Releases](https://github.com/ly2601620664/NetFix/releases/latest) 下载 `NetFix-v1.2.1-win-x64.zip`，解压后双击 `NetFix.exe`（包内附带命令行入口和本说明）
+- 校验下载完整性：包内/发布页附有 `SHA256SUMS.txt`，可用 `CertUtil -hashFile NetFix-v1.2.1-win-x64.zip SHA256` 比对
 - 本仓库只放源码，**不含编译产物**；想自己编译见文末「从源码构建」
 - exe 未做代码签名，Windows SmartScreen 可能提示「未知发布者」，点「更多信息 → 仍要运行」即可（FAQ 有说明）
 
@@ -147,6 +147,9 @@ powershell -NoProfile -ExecutionPolicy Bypass -File ".\NetFix.ps1" -DryRun
 
 ## FAQ
 
+**刚做完深度修复，界面显示 DNS / HTTP 失败？**
+深度修复会重载网卡驱动栈（替代重启），Wi-Fi 重新连接 + DHCP 拿地址通常需要 10–60 秒。NetFix 会最多等 60 秒再复检，期间日志会显示「等待网络恢复…」；若复检仍标「网络恢复中」或失败，等 2 分钟后点「仅诊断」或运行 `NetFix-Diag.bat` 复查，一般此时已经恢复。
+
 **Q：修完要不要重启电脑？**
 默认不需要。`-Deep` 会重载网卡驱动栈来代替重启。极少数情况下 Windows 在 Winsock 重置后仍提示重启，按提示重启一次即可。
 
@@ -214,6 +217,6 @@ powershell -NoProfile -ExecutionPolicy Bypass -File build.ps1 -Release
 校验发布包：
 
 ```powershell
-Get-FileHash .\release\NetFix-v1.2.0-win-x64.zip -Algorithm SHA256
+Get-FileHash .\release\NetFix-v1.2.1-win-x64.zip -Algorithm SHA256
 # 与 release\SHA256SUMS.txt 对比；Linux / macOS 可直接：sha256sum -c SHA256SUMS.txt
 ```
