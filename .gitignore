@@ -1,0 +1,20 @@
+# 编译产物与发布包（走 GitHub Releases）
+NetFix.exe
+release/
+src/NetFix.ico
+
+# 运行/测试临时文件
+_*.png
+_*.log
+_*.json
+docs/_*
+docs/AGENT-NOTES.md
+engine/
+*.tmp
+tests/out/
+
+# IDE
+.vs/
+bin/
+obj/
+.idea/
